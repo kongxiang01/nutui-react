@@ -1752,7 +1752,7 @@ function PopupGesturePanel({
         showScrollbar: false,
         version: 'v2',
         passthroughMode: 'blank-only',
-        scrollInertia: android ? undefined : false,
+        scrollInertia: false,
         onScroll:
           !direct || (expandable && onReachTopChange)
             ? handleScroll
