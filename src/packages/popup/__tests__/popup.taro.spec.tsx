@@ -44,18 +44,25 @@ vi.mock('@tarojs/taro', () => {
         : 'WEAPP'
     },
     createSelectorQuery: () => {
-      let selector: string
+      const selectors: string[] = []
       const query = {
         select: (value: string) => {
-          selector = value
+          selectors.push(value)
           return query
         },
         boundingClientRect: () => query,
         exec: (callback: (rects: unknown[]) => void) => {
-          const node = document.querySelector(selector)
-          const height =
-            systemInfo.rectHeight?.(node) ?? systemInfo.panelRectHeight ?? 400
-          const send = () => callback([{ height }])
+          const rects = selectors.map((selector) => {
+            const node = document.querySelector(selector)
+            const height =
+              node?.tagName === 'SCROLL-VIEW'
+                ? (systemInfo.surfaceHeight ?? systemInfo.windowHeight)
+                : (systemInfo.rectHeight?.(node) ??
+                  systemInfo.panelRectHeight ??
+                  400)
+            return { height }
+          })
+          const send = () => callback(rects)
           if (systemInfo.pressDelay) setTimeout(send, systemInfo.pressDelay)
           else send()
         },
@@ -542,7 +549,7 @@ describe('Popup Taro Component & Duo Adaptation', () => {
     })
     const onClose = vi.fn()
     const body = (
-      <ScrollView id="body" scrollY {...{ nestedScroll: true }}>
+      <ScrollView id="body" scrollY>
         正文
       </ScrollView>
     )
@@ -553,6 +560,7 @@ describe('Popup Taro Component & Duo Adaptation', () => {
       <Popup
         visible
         position="bottom"
+        gestureMode="touch"
         animated={false}
         closeOnPullDown
         onClose={onClose}
@@ -615,6 +623,191 @@ describe('Popup Taro Component & Duo Adaptation', () => {
     pullEvent(target, 'touchMove', y, 100 + ms, 20 + dx)
     pullEvent(target, 'touchEnd', y, 100 + ms + 5, 20 + dx)
   }
+
+  function openScrollPanel(
+    props: React.ComponentProps<typeof Popup> = {},
+    platform = 'android'
+  ) {
+    const view = openPanel(
+      { gestureMode: undefined, expandable: true, ...props },
+      platform
+    )
+    const { panel } = view
+    const id = panel.parentElement!.id
+    function scroll(
+      type: string,
+      scrollTop: number,
+      timeStamp = 500,
+      target = id
+    ) {
+      const handler = scrollHandlers.get(id)![type]
+      act(() =>
+        handler({ target: { id: target }, detail: { scrollTop }, timeStamp })
+      )
+    }
+    return {
+      ...view,
+      scroll,
+      getScrollTop: () => scrollHandlers.get(id)!.scrollTop,
+      content: panel.lastElementChild!,
+    }
+  }
+
+  test('native scroll is the default and leaves business list props untouched', () => {
+    const { panel, content, scroll, getScrollTop } = openScrollPanel()
+    const surface = scrollHandlers.get(panel.parentElement!.id)!
+    expect(surface).toMatchObject({ version: 'v2' })
+    expect(surface).not.toHaveProperty('nestedScroll')
+    expect(scrollHandlers.get('body')).not.toHaveProperty('onScroll')
+    expect(getScrollTop()).toBe(400)
+    expect(panel).toHaveAttribute('data-height', '800vp')
+    expect(content).toHaveAttribute('data-height', '400vp')
+    scroll('onScroll', 600, 100, 'body')
+    expect(content).toHaveAttribute('data-height', '400vp')
+    scroll('onScroll', 600)
+    expect(content).toHaveAttribute('data-height', '600vp')
+    scroll('onScroll', 200)
+    expect(content).toHaveAttribute('data-height', '400vp')
+  })
+
+  test('percentage height uses the actual scroll viewport below the navigation bar', () => {
+    ;(Taro as any).__setMockSystemInfo({
+      surfaceHeight: 750,
+      panelRectHeight: 460,
+    })
+    const { getScrollTop, panel, content } = openScrollPanel(
+      { style: { height: '50%' } },
+      'harmony'
+    )
+    expect(getScrollTop()).toBe(375)
+    expect(panel).toHaveAttribute('data-height', '750vp')
+    expect(content).toHaveAttribute('data-height', '375vp')
+  })
+
+  test('the blank area forwards mask clicks and respects the close guard', () => {
+    const guard = vi.fn().mockReturnValueOnce(false).mockReturnValue(true)
+    const { panel, onClose } = openScrollPanel({ onOverlayClick: guard })
+    const mask = panel.previousElementSibling!
+    fireEvent.click(mask)
+    expect(onClose).not.toHaveBeenCalled()
+    fireEvent.click(mask)
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  test('Android list inertia after release returns the panel without closing it', () => {
+    const { scroll, getScrollTop, onClose } = openScrollPanel()
+    scroll('onDragStart', 400)
+    scroll('onDragEnd', 400)
+    scroll('onScroll', 240)
+    scroll('onScrollEnd', 240)
+    expect(getScrollTop()).toBe(240)
+    act(() => vi.runAllTimers())
+    expect(getScrollTop()).toBe(400)
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  test('scroll snaps up, collapses first, then respects the pull guard', () => {
+    const guard = vi.fn().mockReturnValueOnce(false).mockReturnValue(true)
+    const reach = vi.fn()
+    const { scroll, getScrollTop, onClose } = openScrollPanel({
+      onCloseOnPullDown: guard,
+      onReachTopChange: reach,
+    })
+    scroll('onDragStart', 400, 0)
+    scroll('onDragEnd', 464)
+    expect(getScrollTop()).toBe(800)
+    scroll('onScroll', 800)
+    scroll('onScroll', 800)
+    scroll('onDragStart', 800, 0)
+    scroll('onScroll', 250)
+    scroll('onDragEnd', 250)
+    expect(reach.mock.calls).toEqual([[true], [false]])
+    expect(getScrollTop()).toBe(400)
+    expect(guard).not.toHaveBeenCalled()
+    for (const count of [0, 1]) {
+      scroll('onDragStart', 400, 0)
+      scroll('onDragEnd', 280)
+      expect(onClose).toHaveBeenCalledTimes(count)
+    }
+  })
+
+  test('a scroll flick uses only outer travel and reopening restores the initial dock', () => {
+    const { scroll, getScrollTop, onClose, update, panel, content } =
+      openScrollPanel()
+    scroll('onDragStart', 400, 0)
+    scroll('onScroll', 100, 80, 'body')
+    scroll('onDragEnd', 395, 90)
+    expect(onClose).not.toHaveBeenCalled()
+    act(() => vi.runAllTimers())
+    expect(getScrollTop()).toBe(400)
+    scroll('onDragStart', 400, 100)
+    scroll('onScroll', 380, 130)
+    scroll('onDragEnd', 360, 150)
+    expect(onClose).toHaveBeenCalledTimes(1)
+    update({ visible: false })
+    expect(getScrollTop()).toBe(0)
+    expect(panel.parentElement!.style.transform).toBe('translateY(800vp)')
+    update({ visible: true })
+    act(() => vi.runAllTimers())
+    act(() => vi.runAllTimers())
+    expect(getScrollTop()).toBe(400)
+    expect(panel.lastElementChild).toBe(content)
+    expect(content).toHaveAttribute('data-height', '400vp')
+  })
+
+  test.each(['WEB', 'WEAPP', 'DYNAMIC'])(
+    '%s retains touch layout outside native scroll mode',
+    (env) => {
+      ;(Taro as any).__setMockSystemInfo({ env })
+      const { panel } = openPanel({
+        gestureMode: env === 'DYNAMIC' ? 'touch' : 'scroll',
+        expandable: true,
+        expandableContentFullHeight: true,
+        style: { height: '50%' },
+      })
+      expect(panel.closest('scroll-view')).toBeNull()
+      expect(panel).toHaveAttribute('data-height', '50%')
+    }
+  )
+
+  test('Harmony keeps full content height and can stop between docks without dismissal', () => {
+    const { panel, content, scroll, getScrollTop, onClose } = openScrollPanel(
+      {
+        expandableContentFullHeight: true,
+        expandableBounce: false,
+        closeOnPullDown: false,
+      },
+      'harmony'
+    )
+    expect(getScrollTop()).toBe(0)
+    pullEvent(panel, 'touchStart', 0, 0)
+    scroll('onScroll', 140)
+    scroll('onScrollEnd', 140)
+    expect(content).toHaveAttribute('data-height', '800vp')
+    expect(getScrollTop()).toBe(140)
+    pullEvent(panel, 'touchStart', 0, 0)
+    scroll('onScrollEnd', 50)
+    expect(getScrollTop()).toBe(0)
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  test('scroll swipes only move the outer container and honor the swipe guard', () => {
+    const guard = vi.fn().mockReturnValueOnce(false).mockReturnValue(true)
+    const { panel, onClose } = openScrollPanel(
+      {
+        closeOnSwipeRight: true,
+        onCloseOnSwipeRight: guard,
+      },
+      'ios'
+    )
+    const body = panel.querySelector('#body')!
+    const write = vi.spyOn(body, 'setAttribute')
+    drag(body, 0, 170)
+    expect(onClose).not.toHaveBeenCalled()
+    drag(body, 0, 170)
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(write).not.toHaveBeenCalled()
+  })
 
   test('reports leaving the top when the last gesture is disabled', () => {
     const onReachTopChange = vi.fn()
@@ -766,12 +959,10 @@ describe('Popup Taro Component & Duo Adaptation', () => {
   })
 
   test('uses the dialog name on the panel only', () => {
-    const { panel, rerender, container } = openPanel({ title: '配送' })
+    const { panel, update, container } = openPanel({ title: '配送' })
     expect(panel).toHaveAttribute('role', 'dialog')
     expect(panel).toHaveAttribute('aria-label', '配送')
-    rerender(
-      <Popup visible position="bottom" closeOnPullDown ariaLabel="配送地址" />
-    )
+    update({ ariaLabel: '配送地址' })
     expect(panel).toHaveAttribute('aria-label', '配送地址')
     expect(container.querySelectorAll('[role=dialog]')).toHaveLength(1)
   })
@@ -1041,6 +1232,7 @@ describe('Popup Taro Component & Duo Adaptation', () => {
     const renderPopup = (visible: boolean) => (
       <Popup
         {...props}
+        gestureMode="touch"
         visible={visible}
         position="bottom"
         animated={false}

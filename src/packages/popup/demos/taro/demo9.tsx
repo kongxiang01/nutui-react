@@ -29,7 +29,15 @@ const Demo9 = () => {
         onCloseOnPullDown={() => !guarded}
         onClose={() => setMode(undefined)}
       >
-        <ScrollView scrollY style={{ height: '100%' }}>
+        <ScrollView
+          scrollY
+          style={{ height: '100%' }}
+          {...{
+            version: 'v2',
+            scrollForward: 'selfFirst',
+            scrollBackward: 'selfFirst',
+          }}
+        >
           {Array.from({ length: 20 }, (_, i) => (
             <Cell key={i} title={`正文内容 ${i + 1}`} />
           ))}

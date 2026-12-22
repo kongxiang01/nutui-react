@@ -106,7 +106,7 @@ function sample(point: Finger, time: number) {
   return { x: point.pageX, y: point.pageY, time }
 }
 
-function isPopupRightSwipe(dx: number, dy: number) {
+export function isPopupRightSwipe(dx: number, dy: number) {
   return dx > 0 && Math.abs(dy) <= dx * Math.tan(Math.PI / 6)
 }
 

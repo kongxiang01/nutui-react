@@ -11,7 +11,11 @@ import { createPortal } from 'react-dom'
 import classNames from 'classnames'
 import { Close } from '@nutui/icons-react-taro'
 import { ScrollView, Text, View } from '@tarojs/components'
-import type { ITouchEvent, CommonEventFunction } from '@tarojs/components'
+import type {
+  ITouchEvent,
+  CommonEvent,
+  CommonEventFunction,
+} from '@tarojs/components'
 import ConfigurableCSSTransition from '@/utils/taro/ConfigurableCSSTransition'
 import { useDuoLayout } from '@/hooks/taro/use-duo-layout'
 import { resolveDuoMaskColor } from '@/utils/taro/duo-dialog-appearance'
@@ -24,6 +28,7 @@ import { pxTransform } from '@/utils/taro/px-transform'
 import { useConfig } from '@/packages/configprovider/configprovider.taro'
 import { getWindowInfo } from '@/utils/taro/get-system-info'
 import { useUuid } from '@/hooks/use-uuid'
+import { usePanelTransition } from '@/hooks/use-panel-transition'
 import type { PopupPosition } from '@/types'
 import {
   isPopupAtTop,
@@ -32,9 +37,15 @@ import {
   bindPopupWeb,
   observePopupWeb,
   heightConstraint,
+  percentageHeight,
+  getPopupReleaseSpeed,
+  isPopupRightSwipe,
+  popupGestureSlop,
   popupScrollTolerance,
+  settlePopupDrag,
+  shouldClosePopupOnSwipe,
 } from './utils'
-import type { PopupGesturePanelProps } from './utils'
+import type { PopupGesturePanelProps, PopupTouchSample } from './utils'
 
 const defaultProps: TaroPopupProps = {
   ...defaultOverlayProps,
@@ -87,6 +98,7 @@ const browser = {
 
 const device = {
   read: readNativeViewport,
+  ScrollPanel: ScrollGesturePanel,
   Resize: DynamicResize,
   scrollLayout: hasDynamicScrollLayout,
   // onLayout 与触摸坐标同单位，只有 SelectorQuery 的 vp 需要换算。
@@ -189,6 +201,9 @@ function readNativeViewport() {
     height: windowHeight,
     ratio,
     safeTop,
+    safeBottom: hasValidSafeArea
+      ? Math.max(0, windowHeight - safeArea!.bottom)
+      : 0,
     safeRight,
     android: platform === 'android',
     length: (px: number) => `${px / ratio}vp`,
@@ -271,12 +286,337 @@ const taroGesture = {
   },
 }
 
-function GesturePanel(
-  props: PopupGesturePanelProps & {
-    platform: PopupPlatform
-    panelRef: React.MutableRefObject<any>
+type TaroGesturePanelProps = PopupGesturePanelProps & {
+  options: TaroPopupProps
+  platform: PopupPlatform
+  panelRef: React.MutableRefObject<any>
+  onMaskClick: (event: ITouchEvent) => void
+}
+
+function ScrollGesturePanel(props: TaroGesturePanelProps) {
+  const { options, visible, style, className, header, onClose } = props
+  const harmony = props.platform === 'harmony'
+  const {
+    expandable = false,
+    expandableBounce = true,
+    expandableContentFullHeight,
+    closeOnPullDown = false,
+    closeOnSwipeRight,
+    onReachTopChange,
+    top,
+    children,
+  } = options
+  const id = `nut-popup-scroll-${useUuid()}`
+  const [viewport, setViewport] = useState(readNativeViewport)
+  Taro.useResize(() => setViewport(readNativeViewport()))
+  const { width, safeTop, ratio, length } = viewport
+  const scale = width / 375
+  const [scrollTop, setScrollTop] = useState(0)
+  const { status, duration: ms } = usePanelTransition({
+    in: visible,
+    timeout: props.duration,
+    mountOnEnter: true,
+    nextFrame: nextTick,
+    onEntered: options.afterShow,
+    onExited: options.afterClose,
+  })
+  const open = visible && status === 'entered'
+  const hidden = status !== 'entering' && status !== 'entered'
+
+  // 初始高度由业务样式决定。可展开时外壳始终全屏，只有内部布局随滚动改变。
+  const [{ base, full }, setSize] = useState({ base: 0, full: viewport.height })
+  const [contentHeight, setContentHeight] = useState(0)
+  const settled = useRef(0)
+  const [atTop, setAtTop] = useState(false)
+  const pull = useRef<PopupTouchSample[]>()
+  const swipe = useRef<PopupTouchSample[]>()
+  const [swipeOffset, setSwipeOffset] = useState<number>()
+  // 禁止下拉关闭时，外层只预留从初始高度到全屏的行程。
+  const lower = closeOnPullDown ? 0 : base
+  const fixedContent = expandable && expandableContentFullHeight
+  const height = fixedContent ? full : Math.max(base, contentHeight)
+
+  useEffect(() => {
+    if (!visible) return
+    setSize({ base: 0, full: viewport.height })
+    setContentHeight(0)
+    setSwipeOffset(undefined)
+    pull.current = undefined
+    swipe.current = undefined
+    let active = true
+    nextTick(() => {
+      if (!active) return
+      const query = Taro.createSelectorQuery()
+      // 宿主导航栏会占用窗口高度，按实际滚动视口计算面板行程。
+      query.select(`#${id}`).boundingClientRect()
+      query.select(`#${id}-panel`).boundingClientRect()
+      query.exec(([surface, panel]) => {
+        if (!active || !surface?.height || !panel?.height) return
+        const full = surface.height * ratio
+        // ScrollView 内百分比高度可能以滚动内容为基准。
+        const height =
+          percentageHeight(style.height, full) ?? panel.height * ratio
+        const base = Math.min(full, height)
+        settled.current = base
+        setSize({ base, full })
+        setAtTop(base >= full - popupScrollTolerance)
+        setScrollTop(closeOnPullDown ? base : 0)
+      })
+    })
+    return () => {
+      active = false
+    }
+  }, [
+    visible,
+    id,
+    viewport,
+    ratio,
+    className,
+    closeOnPullDown,
+    expandable,
+    style.height,
+    style.minHeight,
+    style.maxHeight,
+  ])
+
+  // 回弹到原位置时，先让宿主收到松手位置，再下发相同的目标值。
+  useEffect(() => {
+    if (base && scrollTop !== settled.current - lower)
+      nextTick(() => setScrollTop(settled.current - lower))
+  }, [base, lower, scrollTop])
+
+  const reached = open && base > 0 && expandable && atTop && !swipeOffset
+  const notify = useRef(onReachTopChange)
+  notify.current = onReachTopChange
+  useEffect(() => {
+    if (!reached) return
+    notify.current?.(true)
+    return () => notify.current?.(false)
+  }, [reached])
+
+  // 只消费外层事件。速度也按面板实际下移距离计算，正文滚过的距离不计入。
+  function scroll(
+    e: CommonEvent<{ scrollTop: number }>,
+    phase: 'start' | 'move' | 'end' | 'stop'
+  ) {
+    if (
+      !open ||
+      !base ||
+      swipeOffset != null ||
+      (e.target?.id && e.target.id !== id)
+    )
+      return
+    const offset = lower + e.detail.scrollTop
+    // Android 正文松手后的惯性仍可能带动外层，只归位，不再判定关闭。
+    if (phase === 'stop' && !harmony) {
+      if (
+        !pull.current &&
+        Math.abs(offset - settled.current) > popupScrollTolerance
+      )
+        setScrollTop(e.detail.scrollTop)
+      return
+    }
+    const point = {
+      x: 0,
+      y: settled.current - offset,
+      time: taroGesture.time(e),
+    }
+    if (phase === 'start') {
+      pull.current = [point]
+      return
+    }
+    if (expandable) {
+      if (!fixedContent)
+        setContentHeight(Math.min(full, Math.max(base, offset)))
+      setAtTop(offset >= full - popupScrollTolerance)
+    }
+    if (!pull.current) return
+    if (phase === 'move') {
+      if (closeOnPullDown) pull.current.push(point)
+      return
+    }
+
+    let target = settlePopupDrag({
+      base,
+      full,
+      offset,
+      settled: settled.current,
+      scale,
+      expandable,
+      expandableBounce,
+      closeOnPullDown,
+      pullSpeed: getPopupReleaseSpeed('pull', pull.current, point, scale),
+    })
+    pull.current = undefined
+    if (target === 0) {
+      if (!options.onCloseOnPullDown || options.onCloseOnPullDown() === true)
+        return onClose()
+      target = settled.current
+    }
+    settled.current = target
+    setScrollTop(
+      target - lower === scrollTop ? e.detail.scrollTop : target - lower
+    )
   }
-) {
+
+  function startTouch(e: ITouchEvent) {
+    if (!open || !base || e.touches.length !== 1) return
+    const { pageX: x, pageY: y } = e.touches[0]
+    const time = taroGesture.time(e)
+    // 鸿蒙的滚动容器可能只派发 scrollEnd，用按下标记这一笔手势。
+    if (harmony) {
+      pull.current = [{ x: 0, y: 0, time }]
+    }
+    swipe.current =
+      closeOnSwipeRight && x < width / 2 ? [{ x, y, time }] : undefined
+  }
+
+  function moveSwipe(e: ITouchEvent) {
+    const points = swipe.current
+    if (!points) return
+    const { pageX: x, pageY: y } = e.touches[0]
+    const dx = x - points[0].x
+    const dy = y - points[0].y
+    const slop = popupGestureSlop * scale
+    if (points.length === 1) {
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < slop) return
+      if (!isPopupRightSwipe(dx, dy)) {
+        swipe.current = undefined
+        return
+      }
+      pull.current = undefined
+    }
+    points.push({ x, y, time: taroGesture.time(e) })
+    setSwipeOffset(Math.min(settled.current, Math.max(0, dx - slop)))
+  }
+
+  function endSwipe(e: ITouchEvent) {
+    const points = swipe.current
+    swipe.current = undefined
+    if (!points || points.length === 1) return
+    const { pageX: x, pageY: y } = e.changedTouches[0]
+    const distance = x - points[0].x - popupGestureSlop * scale
+    if (
+      shouldClosePopupOnSwipe(distance, settled.current, scale, points, {
+        x,
+        y,
+        time: taroGesture.time(e),
+      }) &&
+      (!options.onCloseOnSwipeRight || options.onCloseOnSwipeRight() === true)
+    )
+      return onClose()
+    setSwipeOffset(undefined)
+  }
+
+  if (
+    !visible &&
+    (status === 'unmounted' || (status === 'exited' && options.destroyOnClose))
+  )
+    return null
+  const padding = safeTop + (expandable ? height : base) - full
+  // 退场要移走整个滚动视口，留在屏内的空白区仍会拦截手势。
+  const translateY = hidden ? full : (swipeOffset ?? 0)
+  const maskClick = options.overlay ? props.onMaskClick : undefined
+  return (
+    <ScrollView
+      id={id}
+      {...{
+        version: 'v2',
+        passthroughMode: options.overlay ? undefined : 'blank-only',
+        scrollInertia: false,
+      }}
+      scrollTop={status === 'exited' ? 0 : scrollTop}
+      scrollY={swipeOffset == null && (expandable || closeOnPullDown)}
+      scrollWithAnimation={open && ms > 0}
+      bounces={false}
+      showScrollbar={false}
+      style={{
+        position: 'fixed',
+        left: 0,
+        bottom: 0,
+        width: '100%',
+        height: '100%',
+        zIndex: style.zIndex,
+        display: !visible && status === 'exited' ? 'none' : 'flex',
+        flexDirection: 'column',
+        transform: `translateY(${length(translateY)})`,
+        transition:
+          swipeOffset != null && open ? 'none' : `transform ${ms}ms ease-out`,
+      }}
+      onDragStart={(e) => scroll(e, 'start')}
+      onScroll={(e) => scroll(e, 'move')}
+      onDragEnd={(e) => scroll(e, 'end')}
+      onScrollEnd={
+        harmony || viewport.android ? (e) => scroll(e, 'stop') : undefined
+      }
+    >
+      <View
+        style={{
+          height: length(full - lower),
+          flexShrink: 0,
+          pointerEvents: maskClick ? 'auto' : 'none',
+        }}
+        onClick={maskClick}
+      />
+      <View
+        id={`${id}-panel`}
+        ref={props.panelRef}
+        className={`${className} nut-popup-gesture-panel`}
+        ariaRole="dialog"
+        ariaLabel={props.ariaLabel}
+        style={{
+          ...style,
+          position: 'relative',
+          bottom: 'auto',
+          flexShrink: 0,
+          ...(base && { height: length(expandable ? full : base) }),
+          ...(expandable && { maxHeight: length(full), paddingBottom: 0 }),
+        }}
+        onClick={options.onClick}
+        onTouchStart={
+          closeOnSwipeRight || harmony
+            ? (e) => startTouch(e as ITouchEvent)
+            : undefined
+        }
+        onTouchMove={
+          closeOnSwipeRight ? (e) => moveSwipe(e as ITouchEvent) : undefined
+        }
+        onTouchEnd={
+          closeOnSwipeRight ? (e) => endSwipe(e as ITouchEvent) : undefined
+        }
+        onTouchCancel={() => {
+          swipe.current = undefined
+          setSwipeOffset(undefined)
+        }}
+      >
+        {top && (
+          <View className="nut-popup-bottom-top" style={{ bottom: '100%' }}>
+            {top}
+          </View>
+        )}
+        <View
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            boxSizing: 'border-box',
+            ...(base && expandable
+              ? {
+                  height: length(height),
+                  paddingBottom: length(viewport.safeBottom),
+                }
+              : { flex: '1 1 auto' }),
+            ...(padding > 0 && { paddingTop: length(padding) }),
+          }}
+        >
+          {header && <View className="nut-popup-gesture-header">{header}</View>}
+          <View className="nut-popup-gesture-body">{children}</View>
+        </View>
+      </View>
+    </ScrollView>
+  )
+}
+
+function GesturePanel(props: TaroGesturePanelProps) {
   const {
     platform,
     panelRef,
@@ -966,9 +1306,14 @@ export const Popup: FunctionComponent<
     ariaLabel || (typeof title === 'string' ? title : undefined)
   const renderPop = () => {
     if (gesturePlatform) {
+      const Panel =
+        native && options.gestureMode !== 'touch'
+          ? deviceAdapter.ScrollPanel
+          : GesturePanel
       return (
-        <GesturePanel
+        <Panel
           platform={gesturePlatform}
+          onMaskClick={handleOverlayClick}
           panelRef={nodeRef}
           options={options}
           ariaLabel={dialogLabel}
